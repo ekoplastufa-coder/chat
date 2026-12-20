@@ -370,242 +370,185 @@ def empty_sku(sku):
     }
 
 
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from collections import Counter, defaultdict
+
+
+def finance_decimal(value):
+    """None means absent; zero is a valid amount. Reject malformed money."""
+    if isinstance(value, dict):
+        if value.get('currency') not in (None, '', 'RUB'):
+            raise ValueError('Unexpected finance currency')
+        value = value.get('amount')
+    if value is None:
+        return None
+    try:
+        amount = Decimal(str(value).replace(' ', '').replace(',', '.'))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError('Invalid finance amount') from exc
+    if not amount.is_finite():
+        raise ValueError('Non-finite finance amount')
+    return amount
+
+
+def finance_zero(value):
+    amount = finance_decimal(value)
+    return Decimal(0) if amount is None else amount
+
+
+def finance_round(value):
+    return float(value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+
+
+def finance_commission(block):
+    # Actual commission is stored as a signed amount in the current API schema.
+    # Legacy fallback is retained for compatibility; if both differ, flag for review.
+    current = finance_decimal(block.get('commission'))
+    return finance_zero(block.get('sale_commission')) if current is None else current
+
+
 def aggregate_finance(rows):
-
     result = {}
+    fields = ('sales', 'commission', 'logistics', 'item_fees', 'other')
 
-    # -----------------------------------------------------
-    # POSTING operations
-    # -----------------------------------------------------
-
-    for row in rows:
-
-        category = str(
-            row.get("accrued_category") or ""
-        ).upper()
-
-        posting = row.get("posting")
-
-        if category != "POSTING":
-            continue
-
-        if not isinstance(posting, dict):
-            continue
-
-        products = posting.get("products", []) or []
-
-        for product in products:
-
-            if not isinstance(product, dict):
-                continue
-
-            sku = product.get("sku")
-
-            if sku is None:
-                continue
-
-            sku = str(sku)
-
-            item = result.setdefault(
-                sku,
-                empty_sku(sku),
-            )
-
-            item["posting_operations"] += 1
-
-            quantity = int(
-                product.get("quantity") or 1
-            )
-
-            item["quantity"] += quantity
-
-            # -------------------------------
-            # COMMISSION
-            # -------------------------------
-
-            commission_block = product.get(
-                "commission"
-            ) or {}
-
-            sale_amount = money(
-                commission_block.get(
-                    "sale_amount"
-                )
-            )
-
-            sale_price = money(
-                commission_block.get(
-                    "sale_price"
-                )
-            )
-
-            seller_price = money(
-                commission_block.get(
-                    "seller_price"
-                )
-            )
-
-            commission = money(
-                commission_block.get(
-                    "sale_commission"
-                )
-            )
-
-            if sale_amount:
-                revenue = abs(sale_amount)
-
-            elif sale_price:
-                revenue = abs(sale_price)
-
-            else:
-                revenue = abs(seller_price)
-
-            item["sales"] += revenue
-
-            item["commission"] += abs(
-                commission
-            )
-
-            # -------------------------------
-            # DELIVERY
-            # -------------------------------
-
-            delivery = product.get(
-                "delivery"
-            ) or {}
-
-            delivery_total = money(
-                delivery.get(
-                    "total_accrued"
-                )
-            )
-
-            # total_accrued already represents
-            # delivery services total.
-            item["logistics"] += abs(
-                delivery_total
-            )
-
-    # -----------------------------------------------------
-    # ITEM fees
-    # -----------------------------------------------------
+    def item_for(sku):
+        sku = str(sku)
+        if sku not in result:
+            result[sku] = empty_sku(sku)
+            result[sku].update({k: Decimal(0) for k in (*fields, 'bonus')})
+            result[sku]['net_quantity'] = 0
+        return result[sku]
 
     for row in rows:
-
-        category = str(
-            row.get("accrued_category") or ""
-        ).upper()
-
-        if category != "ITEM":
-            continue
-
-        item_fees = row.get(
-            "item_fees"
-        )
-
-        if not isinstance(item_fees, dict):
-            continue
-
-        groups = item_fees.get(
-            "fees",
-            []
-        ) or []
-
-        for group in groups:
-
-            if not isinstance(group, dict):
+        category = str(row.get('accrued_category') or '').upper()
+        if category == 'POSTING':
+            posting = row.get('posting')
+            if not isinstance(posting, dict):
                 continue
-
-            sku = group.get("sku")
-
-            if sku is None:
-                continue
-
-            sku = str(sku)
-
-            item = result.setdefault(
-                sku,
-                empty_sku(sku),
-            )
-
-            item["item_operations"] += 1
-
-            fees = group.get(
-                "fees",
-                []
-            ) or []
-
-            for fee in fees:
-
-                if not isinstance(fee, dict):
+            for product in posting.get('products') or []:
+                if not isinstance(product, dict) or product.get('sku') is None:
                     continue
-
-                amount = money(
-                    fee.get("accrued")
-                )
-
-                item["item_fees"] += abs(
-                    amount
-                )
-
-    # -----------------------------------------------------
-    # FINAL CALCULATION
-    # -----------------------------------------------------
-
-    output = []
-
+                item = item_for(product['sku'])
+                item['posting_operations'] += 1
+                # Preserve the old quantity contract (not net units sold).
+                item['quantity'] += int(product.get('quantity') or 1)
+                block = product.get('commission') or {}
+                # Never turn a reference price into a financial transaction.
+                sale = finance_zero(block.get('sale_amount'))
+                item['sales'] += sale
+                # POSTING quantities include logistics-only rows. Keep legacy quantity
+                # unchanged but expose signed realization units separately.
+                raw_qty = product.get('quantity')
+                if sale and raw_qty is not None:
+                    q = int(raw_qty)
+                    if q < 0:
+                        raise ValueError('Unexpected negative quantity; validate API schema')
+                    item['net_quantity'] += q if sale > 0 else -q
+                # bonus is in addition to sale_amount; coinvestment is already in it.
+                # Carry bonus in other (expense-positive convention) to retain
+                # after_ozon = sales - ozon_total, and expose its own signed field.
+                bonus = finance_zero(block.get('bonus'))
+                item['bonus'] += bonus
+                item['other'] -= bonus
+                # Keep the existing expense-positive output convention.
+                item['commission'] -= finance_commission(block)
+                delivery = product.get('delivery') or {}
+                item['logistics'] -= finance_zero(delivery.get('total_accrued'))
+        elif category == 'ITEM':
+            fees = row.get('item_fees')
+            if not isinstance(fees, dict):
+                continue
+            for group in fees.get('fees') or []:
+                if not isinstance(group, dict) or group.get('sku') is None:
+                    continue
+                item = item_for(group['sku'])
+                item['item_operations'] += 1
+                for fee in group.get('fees') or []:
+                    if isinstance(fee, dict):
+                        item['item_fees'] -= finance_zero(fee.get('accrued'))
     for item in result.values():
+        item['ozon_total'] = sum((item[k] for k in fields[1:]), Decimal(0))
+        item['after_ozon'] = item['sales'] - item['ozon_total']
+        if item['sales'] > 0:
+            item['ozon_pct'] = finance_round(item['ozon_total'] / item['sales'] * 100)
+        for k in (*fields, 'bonus', 'ozon_total', 'after_ozon'):
+            item[k] = finance_round(item[k])
+    return sorted(result.values(), key=lambda x: x['sales'], reverse=True)
 
-        item["ozon_total"] = (
-            item["commission"]
-            + item["logistics"]
-            + item["item_fees"]
-            + item["other"]
-        )
 
-        item["after_ozon"] = (
-            item["sales"]
-            - item["ozon_total"]
-        )
+def reconcile_finance(rows, aggregated):
+    """Read-only diagnostic: a gap is never automatically allocated to SKU."""
+    totals = defaultdict(Decimal)
+    missing = Counter()
+    ids = Counter()
+    differing_commission_fields = 0
+    missing_sale_amount_with_price = 0
+    missing_realization_quantity = 0
+    sale_amount_component_mismatch = 0
+    posting_rows_with_gap = 0
+    item_rows_with_gap = 0
+    for row in rows:
+        category = str(row.get('accrued_category') or 'UNKNOWN').upper()
+        amount = finance_decimal(row.get('total_amount'))
+        if amount is None:
+            missing[category] += 1
+        else:
+            totals[category] += amount
+        if row.get('accrual_id') not in (None, ''):
+            ids[str(row['accrual_id'])] += 1
+        else:
+            missing['accrual_id'] += 1
+        if category == 'POSTING':
+            components = Decimal(0)
+            for product in (row.get('posting') or {}).get('products') or []:
+                if not isinstance(product, dict):
+                    continue
+                block = product.get('commission') or {}
+                actual = finance_decimal(block.get('commission'))
+                legacy = finance_decimal(block.get('sale_commission'))
+                if actual is not None and legacy is not None and actual != legacy:
+                    differing_commission_fields += 1
+                sale = finance_decimal(block.get('sale_amount'))
+                if sale is None and (finance_zero(block.get('sale_price')) or finance_zero(block.get('seller_price'))):
+                    missing_sale_amount_with_price += 1
+                if sale and product.get('quantity') is None:
+                    missing_realization_quantity += 1
+                if sale is not None and block.get('sale_price') is not None and sale != finance_zero(block.get('sale_price')) + finance_zero(block.get('coinvestment')):
+                    sale_amount_component_mismatch += 1
+                if product.get('sku') is not None:
+                    components += (sale or Decimal(0)) + finance_commission(block) + finance_zero(block.get('bonus'))
+                    components += finance_zero((product.get('delivery') or {}).get('total_accrued'))
+            if amount is not None and amount != components:
+                posting_rows_with_gap += 1
+        elif category == 'ITEM':
+            components = sum((finance_zero(fee.get('accrued'))
+                for group in (row.get('item_fees') or {}).get('fees') or []
+                if isinstance(group, dict) and group.get('sku') is not None
+                for fee in group.get('fees') or [] if isinstance(fee, dict)), Decimal(0))
+            if amount is not None and amount != components:
+                item_rows_with_gap += 1
+    ledger = sum(totals.values(), Decimal(0))
+    sku_total = sum((Decimal(str(x['after_ozon'])) for x in aggregated), Decimal(0))
+    sku_categories = totals['POSTING'] + totals['ITEM']
+    duplicates = sum(n - 1 for n in ids.values() if n > 1)
+    return {
+        'ledger_total_known': finance_round(ledger),
+        'ledger_by_category': {k: finance_round(v) for k, v in sorted(totals.items())},
+        'sku_after_ozon': finance_round(sku_total),
+        'unallocated_category_total': finance_round(ledger - sku_categories),
+        'posting_item_gap': finance_round(sku_categories - sku_total),
+        'ledger_minus_sku': finance_round(ledger - sku_total),
+        'missing_fields': dict(missing),
+        'duplicate_accrual_ids': duplicates,
+        'differing_commission_fields': differing_commission_fields,
+        'missing_sale_amount_with_price': missing_sale_amount_with_price,
+        'missing_realization_quantity': missing_realization_quantity,
+        'sale_amount_component_mismatch': sale_amount_component_mismatch,
+        'posting_rows_with_gap': posting_rows_with_gap,
+        'item_rows_with_gap': item_rows_with_gap,
+        'release_verified': False,  # Requires independent raw December reconciliation.
+    }
 
-        if item["sales"] > 0:
-
-            item["ozon_pct"] = (
-                item["ozon_total"]
-                / item["sales"]
-                * 100
-            )
-
-        for key in [
-            "sales",
-            "commission",
-            "logistics",
-            "item_fees",
-            "other",
-            "ozon_total",
-            "after_ozon",
-        ]:
-
-            item[key] = round(
-                item[key],
-                2,
-            )
-
-        if item["ozon_pct"] is not None:
-
-            item["ozon_pct"] = round(
-                item["ozon_pct"],
-                2,
-            )
-
-        output.append(item)
-
-    output.sort(
-        key=lambda x: x["sales"],
-        reverse=True,
-    )
-
-    return output
 
 
 # =========================================================
@@ -689,6 +632,9 @@ async def finance(
     )
 
     totals = {
+        "bonus": round(sum(x["bonus"] for x in aggregated), 2),
+        "other": round(sum(x["other"] for x in aggregated), 2),
+        "net_quantity": sum(x["net_quantity"] for x in aggregated),
         "sales": round(
             sum(x["sales"] for x in aggregated),
             2,
@@ -715,7 +661,7 @@ async def finance(
         ),
     }
 
-    if totals["sales"]:
+    if totals["sales"] > 0:
 
         totals["ozon_pct"] = round(
             totals["ozon_total"]
@@ -734,6 +680,7 @@ async def finance(
         "operations_count": len(rows),
         "sku_count": len(aggregated),
         "totals": totals,
+        "reconciliation": reconcile_finance(rows, aggregated),
         "data": aggregated,
     }
 
